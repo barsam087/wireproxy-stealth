@@ -163,13 +163,28 @@ func extractPort(addr string) uint16 {
 	return uint16(port)
 }
 
-func lockNetwork(sections []wireproxy.RoutineSpawner, infoAddr *string) {
+func lockNetwork(conf *wireproxy.Configuration, infoAddr *string) {
 	var rules []landlock.Rule
 	if infoAddr != nil && *infoAddr != "" {
 		rules = append(rules, landlock.BindTCP(extractPort(*infoAddr)))
 	}
 
-	for _, section := range sections {
+	// Stealth transport needs an outbound TCP connection to the WireGuard server.
+	if conf.Device.Stealth {
+		for _, peer := range conf.Device.Peers {
+			if peer.Endpoint == nil {
+				continue
+			}
+			if _, portStr, err := net.SplitHostPort(*peer.Endpoint); err == nil {
+				if port, err := strconv.Atoi(portStr); err == nil {
+					rules = append(rules, landlock.ConnectTCP(uint16(port)))
+					break
+				}
+			}
+		}
+	}
+
+	for _, section := range conf.Routines {
 		switch section := section.(type) {
 		case *wireproxy.TCPServerTunnelConfig:
 			rules = append(rules, landlock.ConnectTCP(extractPort(section.Target)))
@@ -250,7 +265,7 @@ func main() {
 		return
 	}
 
-	lockNetwork(conf.Routines, info)
+	lockNetwork(conf, info)
 
 	if isDaemonProcess {
 		os.Stdout, _ = os.Open(os.DevNull)

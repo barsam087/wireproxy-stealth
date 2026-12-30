@@ -71,7 +71,25 @@ func StartWireguard(conf *Configuration, logLevel int) (*VirtualTun, error) {
 	if err != nil {
 		return nil, err
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(logLevel, ""))
+	var bind conn.Bind = conn.NewDefaultBind()
+	if deviceConf.Stealth {
+		var serverAddr string
+		for _, peer := range deviceConf.Peers {
+			if peer.Endpoint != nil {
+				serverAddr = *peer.Endpoint
+				break
+			}
+		}
+		if serverAddr == "" {
+			return nil, fmt.Errorf("Stealth requires a peer Endpoint")
+		}
+		stealthBind, err := NewStealthBind(serverAddr, deviceConf.StealthSNI)
+		if err != nil {
+			return nil, err
+		}
+		bind = stealthBind
+	}
+	dev := device.NewDevice(tun, bind, device.NewLogger(logLevel, ""))
 	err = dev.IpcSet(setting.IpcRequest)
 	if err != nil {
 		dev.Close()

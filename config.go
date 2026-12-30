@@ -33,6 +33,8 @@ type DeviceConfig struct {
 	ListenPort         *int
 	CheckAlive         []netip.Addr
 	CheckAliveInterval int
+	Stealth            bool
+	StealthSNI         string
 }
 
 type UDPProxyTunnelConfig struct {
@@ -324,6 +326,15 @@ func ParseInterface(cfg *ini.File, device *DeviceConfig) error {
 		}
 
 		device.CheckAliveInterval = value
+	}
+
+	if sectionKey, err := section.GetKey("Stealth"); err == nil {
+		value := strings.ToLower(strings.TrimSpace(sectionKey.String()))
+		device.Stealth = value == "true" || value == "yes" || value == "1" || value == "on"
+	}
+
+	if sectionKey, err := section.GetKey("StealthSNI"); err == nil {
+		device.StealthSNI = strings.TrimSpace(sectionKey.String())
 	}
 
 	return nil

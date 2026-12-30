@@ -1,322 +1,285 @@
-# wireproxy
+# wireproxy with WireGuard-over-TLS ("Stealth") transport
 
-[![ISC licensed](https://img.shields.io/badge/license-ISC-blue)](./LICENSE)
-[![Build status](https://github.com/octeep/wireproxy/actions/workflows/build.yml/badge.svg)](https://github.com/octeep/wireproxy/actions)
-[![Documentation](https://img.shields.io/badge/godoc-wireproxy-blue)](https://pkg.go.dev/github.com/octeep/wireproxy)
+This repository is a patched build of
+[`windtf/wireproxy`](https://github.com/windtf/wireproxy) that adds Proton
+VPN-style WireGuard-over-TLS ("Stealth") transport, for use on networks where
+**UDP is blocked**.
 
-A wireguard client that exposes itself as a socks5/http proxy or tunnels.
+Upstream wireproxy only supports WireGuard over UDP. Proton's WireGuard
+endpoint (for example `134.82.75.136:51820` in a Proton VPN config) listens on
+UDP, so the handshake times out when UDP is blocked. The same server is
+reachable on **TCP 443** and speaks Proton's "Stealth" transport: WireGuard
+packets carried inside TLS using TunSafe-style framing. The patch below teaches
+wireproxy that transport.
 
-# What is this
+Upstream base: `windtf/wireproxy` master at commit
+`e00074911d2e8b23bac6b74703fa1a2b522cff2b` (v1.0.8-dev).
 
-`wireproxy` is a completely userspace application that connects to a wireguard peer,
-and exposes a socks5/http proxy or tunnels on the machine. This can be useful if you need
-to connect to certain sites via a wireguard peer, but can't be bothered to setup a new network
-interface for whatever reasons.
+---
 
-# Why you might want this
+## Protocol background
 
-- You simply want to use wireguard as a way to proxy some traffic.
-- You don't want root permission just to change wireguard settings.
+Proton's TCP/TLS WireGuard transport wraps the normal WireGuard datagrams in
+two layers:
 
-Currently, I'm running wireproxy connected to a wireguard server in another country,
-and configured my browser to use wireproxy for certain sites. It's pretty useful since
-wireproxy is completely isolated from my network interfaces, and I don't need root to configure
-anything.
+1. **TLS** on TCP 443. The server accepts a TLS handshake with a public SNI
+   (a real-looking domain from Proton's list) and a self-signed/opaque
+   certificate, so certificate verification is disabled client-side.
+2. **TunSafe framing** inside the TLS stream. Each WireGuard packet is
+   prefixed with a 2-byte big-endian header:
+   - bits `[15:14]` = frame type: `0b00` normal (full WireGuard packet),
+     `0b10` data (WireGuard data packet with its 16-byte header stripped)
+   - bits `[13:0]` = payload length (max 16383)
 
-Users who want something similar but for Amnezia VPN can use [this fork](https://github.com/artem-russkikh/wireproxy-awg)
-of wireproxy by [@artem-russkikh](https://github.com/artem-russkikh).
+   For `0b10` frames the receiver reconstructs the stripped 16-byte
+   WireGuard data header (receiver index + incrementing counter) from the
+   previously seen packet. This saves 14 bytes per packet so a full-MTU
+   packet still fits in a single TCP segment.
 
-# Feature
+The stream is bidirectional and order-preserving, so exactly one TLS
+connection carries all WireGuard traffic for the peer.
 
-- TCP static routing for client and server
-- SOCKS5/HTTP proxy (currently only CONNECT is supported)
-- Transparent TLS ([SNI](https://en.wikipedia.org/wiki/Server_Name_Indication)) proxy
+---
 
-# TODO
+## Changes made to wireproxy
 
-- UDP Support in SOCKS5
-- UDP static routing
+Only four files differ from upstream: one new file and three small
+modifications. Upstream's existing tunnels, DNS handling, health endpoint,
+and proxy implementations are unchanged.
 
-# Usage
+### 1. `stealth_bind.go` (new file)
 
-```bash
-./wireproxy [-c path to config]
+Implements a `conn.Bind` for wireguard-go that sends/receives WireGuard
+packets over the TLS + TunSafe transport.
+
+**TunSafe framing**
+
+- `tunSafeState` tracks the last sent/received WireGuard data prefix and
+  counter per direction.
+- `wgToTunSafe` / `wgToTunSafeNormal` / `wgToTunSafeData` convert an
+  outgoing WireGuard packet into a normal or shortened data frame.
+- `prepareWgPacket` / `onRecvPacket` / `parseTunSafeHeader` parse incoming
+  frames and reconstruct the stripped header for data frames.
+- `frameWriter` and `frameReader` provide mutex-protected packet I/O over
+  an `io.Writer` / `io.Reader` (the TLS connection).
+
+**TLS bind (`stealthBind`)**
+
+- Implements wireguard-go's `conn.Bind` interface:
+  `Open`, `Close`, `SetMark`, `Send`, `ParseEndpoint`, `BatchSize`.
+- `NewStealthBind(serverAddr, sni)` takes the peer endpoint (`IP:port`,
+  e.g. `134.82.75.136:443`) and an optional SNI. If SNI is empty it is
+  derived deterministically from the server IPv4 address.
+- `Open` is lazy, like Proton's implementation: it does not connect until
+  the first packet is sent or received. `SetMark` is a no-op.
+- `dialLocked` dials TCP with a 10 s timeout, disables Nagle, enables
+  keepalive, then upgrades to TLS with:
+  - `InsecureSkipVerify: true` (server uses a non-public/self-signed cert)
+  - `ServerName: <SNI>`
+  - `MinVersion: TLS 1.2`
+  - 10 s handshake deadline
+- `BatchSize()` returns `1` because TCP/TLS is a sequential stream.
+- `stealthEndpoint` implements `conn.Endpoint` for the WireGuard peer.
+
+**Reconnect handling (differs from the reference pVPN implementation)**
+
+- The receive function runs an internal loop: on a read error it drops the
+  connection and retries every 500 ms until `Close` is called, instead of
+  returning an error and permanently killing wireguard-go's receive
+  goroutine. It returns `net.ErrClosed` only once the bind is closed.
+- `Send` retries once after a write failure by re-dialing the TLS
+  connection.
+- `Close` marks the bind closed and closes the active connection;
+  wireguard-go may reopen the bind again (e.g. during endpoint updates),
+  which resets the closed flag.
+
+**SNI generation**
+
+- `stealthSNIDomains` contains the 29 domains Proton's client uses for
+  camouflage SNI (Google, Microsoft, Cloudflare, GitHub, Amazon, etc.).
+- `generateStealthSNI(host)` picks `(ip[2]*256 + ip[3]) % len(list)` for
+  IPv4 addresses, matching pVPN's deterministic selection. For
+  `134.82.75.136` this resolves to `s3.amazonaws.com`.
+- Can be overridden per config with `StealthSNI`.
+
+References used while writing this: ProtonVPN's `wireguard-tunnel-tcp.dll`
+(bundled with Proton VPN for Windows 5.1.10, a wireguard-go fork using
+TunSafe's `StdNetBindTcp`), TunSafe's `docs/WireGuard TCP.txt`, and the
+open-source Linux client [`YourDoritos/pVPN`](https://github.com/YourDoritos/pVPN)
+(`internal/stealth/framing.go`, `tlsbind.go`, `stealth.go`).
+
+### 2. `config.go`
+
+- `DeviceConfig` gained two fields:
+
+  ```go
+  Stealth    bool
+  StealthSNI string
+  ```
+
+- `ParseInterface` reads two new optional `[Interface]` keys:
+
+  ```go
+  if sectionKey, err := section.GetKey("Stealth"); err == nil {
+      value := strings.ToLower(strings.TrimSpace(sectionKey.String()))
+      device.Stealth = value == "true" || value == "yes" || value == "1" || value == "on"
+  }
+
+  if sectionKey, err := section.GetKey("StealthSNI"); err == nil {
+      device.StealthSNI = strings.TrimSpace(sectionKey.String())
+  }
+  ```
+
+No other config parsing was changed. The new keys work with `--configtest`.
+
+### 3. `wireguard.go`
+
+`StartWireguard` previously always used `conn.NewDefaultBind()` (UDP). It
+now chooses the bind based on `deviceConfig.Stealth`:
+
+```go
+var bind conn.Bind = conn.NewDefaultBind()
+if deviceConf.Stealth {
+    var serverAddr string
+    for _, peer := range deviceConf.Peers {
+        if peer.Endpoint != nil {
+            serverAddr = *peer.Endpoint
+            break
+        }
+    }
+    if serverAddr == "" {
+        return nil, fmt.Errorf("Stealth requires a peer Endpoint")
+    }
+    stealthBind, err := NewStealthBind(serverAddr, deviceConf.StealthSNI)
+    if err != nil {
+        return nil, err
+    }
+    bind = stealthBind
+}
+dev := device.NewDevice(tun, bind, device.NewLogger(logLevel, ""))
 ```
 
-```bash
-usage: wireproxy [-h|--help] [-c|--config "<value>"] [-s|--silent]
-                 [-d|--daemon] [-i|--info "<value>"] [-v|--version]
-                 [-n|--configtest]
+When `Stealth` is not set, behaviour is identical to upstream.
 
-                 Userspace wireguard client for proxying
+### 4. `cmd/wireproxy/main.go`
 
-Arguments:
+wireproxy sandboxes itself with Landlock. Previously `lockNetwork` only
+allowed **inbound** TCP binds on proxy ports (plus explicit tunnel targets),
+so the new outbound TLS dial to the Stealth endpoint failed with
+`connect: permission denied` inside the sandbox.
 
-  -h  --help        Print help information
-  -c  --config      Path of configuration file
-                    Default paths: /etc/wireproxy/wireproxy.conf, $HOME/.config/wireproxy.conf
-  -s  --silent      Silent mode
-  -d  --daemon      Make wireproxy run in background
-  -i  --info        Specify the address and port for exposing health status
-  -v  --version     Print version
-  -n  --configtest  Configtest mode. Only check the configuration file for
-                    validity.
+- `lockNetwork` now takes the parsed `*wireproxy.Configuration` instead of
+  `conf.Routines`.
+- If `conf.Device.Stealth` is true, the port of the first peer `Endpoint`
+  is added as `landlock.ConnectTCP(port)` so the TLS transport may dial
+  out. Bind rules for SOCKS5/HTTP/SNI/health ports are unchanged.
+- Call site updated: `lockNetwork(conf.Routines, info)` →
+  `lockNetwork(conf, info)`.
+
+No other sandboxing (pledge, path restrictions, TLS file allowances) was
+modified.
+
+---
+
+## Configuration
+
+Add `Stealth = true` under `[Interface]` and point the peer `Endpoint` at
+the server's **TCP** entry point (`ip:443`) instead of its UDP port.
+
+### New `[Interface]` options
+
+| Key | Values | Default | Description |
+| --- | --- | --- | --- |
+| `Stealth` | `true`/`yes`/`1`/`on` | `false` | Tunnel WireGuard over TLS instead of UDP |
+| `StealthSNI` | domain name | auto | TLS SNI override; auto-picked from the server IPv4 |
+
+Example `[Interface]` / `[Peer]` pair:
+
+```ini
+[Interface]
+Address = 10.2.0.2/32
+PrivateKey = <private key>
+DNS = 10.2.0.1
+Stealth = true
+# StealthSNI = s3.amazonaws.com   # optional; auto-derived when omitted
+
+[Peer]
+PublicKey = <public key>
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 134.82.75.136:443
 ```
 
-# Build instruction
+When `Stealth = true`, the peer `Endpoint` must be the server's TCP entry
+point, not the UDP port. All other wireproxy options (SOCKS5, HTTP, SNI,
+tunnels, health endpoint, `CheckAlive`, etc.) work as in upstream; see the
+upstream documentation in the git history for the full sample config.
+
+---
+
+## Build and run
 
 ```bash
-git clone https://github.com/octeep/wireproxy
-cd wireproxy
 make
+./wireproxy -c myconfig.conf
+# or with the health endpoint:
+./wireproxy -c myconfig.conf --info 0.0.0.0:9080
 ```
 
-# Install
+Docker:
 
 ```bash
-go install github.com/windtf/wireproxy/cmd/wireproxy@v1.1.2 # or @latest
+docker build -t wireproxy-stealth:latest .
+docker run --rm -p 127.0.0.1:25344:25344 -p 127.0.0.1:25345:25345 \
+  -v /path/to/wireproxy.conf:/etc/wireproxy/config:ro \
+  wireproxy-stealth:latest
 ```
 
-# Use with VPN
+A ready-to-run example setup (Proton VPN config, `wireproxy.conf`, and
+`docker-compose.yml` with SOCKS5 on `127.0.0.1:25344`, HTTP on
+`127.0.0.1:25345`, and health on `127.0.0.1:9080`) lives in the deployment
+directory `E:\wiretest`.
 
-Instructions for using wireproxy with Firefox container tabs and auto-start on MacOS can be found [here](/UseWithVPN.md).
+---
 
-# Sample config file
+## Verification performed
 
-```ini
-# The [Interface] and [Peer] configurations follow the same semantics and meaning
-# of a wg-quick configuration. To understand what these fields mean, please refer to:
-# https://wiki.archlinux.org/title/WireGuard#Persistent_configuration
-# https://www.wireguard.com/#simple-network-interface
-[Interface]
-Address = 10.200.200.2/32 # The subnet should be /32 and /128 for IPv4 and v6 respectively
-# MTU = 1420 (optional)
-PrivateKey = uCTIK+56CPyCvwJxmU5dBfuyJvPuSXAq1FzHdnIxe1Q=
-# PrivateKey = $MY_WIREGUARD_PRIVATE_KEY # Alternatively, reference environment variables
-DNS = 10.200.200.1
+- `--configtest` accepted the new config (`Config OK`).
+- Container logs show `peer(4c0i…usEo) - Received handshake response`.
+- `GET /readyz` returns `200` with fresh timestamps; wireproxy's built-in
+  ICMP check pings `8.8.8.8` and `8.8.4.4` **through the tunnel**:
 
-[Peer]
-PublicKey = QP+A67Z2UBrMgvNIdHv8gPel5URWNLS4B3ZQ2hQIZlg=
-# PresharedKey = UItQuvLsyh50ucXHfjF0bbR4IIpVBd74lwKc8uIPXXs= (optional)
-Endpoint = my.ddns.example.com:51820
-# PersistentKeepalive = 25 (optional)
+  ```json
+  {"8.8.4.4":1798595210,"8.8.8.8":1798595210}
+  ```
 
-# TCPClientTunnel is a tunnel listening on your machine,
-# and it forwards any TCP traffic received to the specified target via wireguard.
-# Flow:
-# <an app on your LAN> --> localhost:25565 --(wireguard)--> play.cubecraft.net:25565
-[TCPClientTunnel]
-BindAddress = 127.0.0.1:25565
-Target = play.cubecraft.net:25565
+- `curl -x http://127.0.0.1:25345 https://www.google.com/generate_204` →
+  `204`
+- `curl --socks5-hostname 127.0.0.1:25344 https://www.google.com/generate_204`
+  → `204`
+- Exit IP through the proxy: `134.82.75.143`, Marseille, FR, AS208172
+  Proton AG.
 
-# TCPServerTunnel is a tunnel listening on wireguard,
-# and it forwards any TCP traffic received to the specified target via local network.
-# Flow:
-# <an app on your wireguard network> --(wireguard)--> 172.16.31.2:3422 --> localhost:25545
-[TCPServerTunnel]
-ListenPort = 3422
-Target = localhost:25545
+---
 
-# STDIOTunnel is a tunnel connecting the standard input and output of the wireproxy
-# process to the specified TCP target via wireguard.
-# This is especially useful to use wireproxy as a ProxyCommand parameter in openssh
-# For example:
-#    ssh -o ProxyCommand='wireproxy -c myconfig.conf' ssh.myserver.net
-# Flow:
-# Piped command -->(wireguard)--> ssh.myserver.net:22
-[STDIOTunnel]
-Target = ssh.myserver.net:22
+## Notes and limitations
 
-# Socks5 creates a socks5 proxy on your LAN, and all traffic would be routed via wireguard.
-[Socks5]
-BindAddress = 127.0.0.1:25344
-
-# Socks5 authentication parameters, specifying username and password enables
-# proxy authentication.
-#Username = ...
-# Avoid using spaces in the password field
-#Password = ...
-
-# Domain whitelist routing (optional). When TunnelDomains is set, only connections
-# whose destination host matches one of the patterns are routed through wireguard;
-# every other connection is dialed directly over your normal network. When
-# TunnelDomains is unset, all traffic is routed through wireguard (default).
-# Each TunnelDomains line is a single, full Go regular expression (RE2). Repeat
-# the key for multiple patterns; do NOT comma-separate (so quantifiers like {2,4}
-# keep working). Matching is case-insensitive and a trailing dot is ignored.
-#TunnelDomains = ^(.*\.)?example\.com$
-#TunnelDomains = ^ipinfo\.io$
-# Set LogDomains = true to log every connection's destination host and whether it
-# was routed to the TUNNEL or DIRECT. Useful for discovering which domains your
-# apps reach before writing TunnelDomains. Off by default.
-#LogDomains = true
-
-# http creates a http proxy on your LAN, and all traffic would be routed via wireguard.
-[http]
-BindAddress = 127.0.0.1:25345
-
-# HTTP authentication parameters, specifying username and password enables
-# proxy authentication.
-#Username = ...
-# Avoid using spaces in the password field
-#Password = ...
-
-# Specifying certificate and key enables HTTPS
-#CertFile = ...
-#KeyFile = ...
-
-# TunnelDomains / LogDomains work here too (same semantics as [Socks5] above).
-#TunnelDomains = ^(.*\.)?example\.com$
-#LogDomains = true
-
-# SNI creates a transparent TLS proxy on your LAN, and all traffic would be routed via wireguard,
-# using Server Name Indication as routing destination.
-[SNI]
-BindAddress = 0.0.0.0:443
-
-# TunnelDomains / LogDomains work here too, matched against the TLS SNI hostname.
-#TunnelDomains = ^(.*\.)?example\.com$
-#LogDomains = true
-```
-
-Alternatively, if you already have a wireguard config, you can import it in the
-wireproxy config file like this:
-
-```ini
-WGConfig = <path to the wireguard config>
-
-# Same semantics as above
-[TCPClientTunnel]
-...
-
-[TCPServerTunnel]
-...
-
-[Socks5]
-...
-```
-
-Having multiple peers is also supported. `AllowedIPs` would need to be specified
-such that wireproxy would know which peer to forward to.
-
-```ini
-[Interface]
-Address = 10.254.254.40/32
-PrivateKey = XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
-
-[Peer]
-Endpoint = 192.168.0.204:51820
-PublicKey = YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY=
-AllowedIPs = 10.254.254.100/32
-PersistentKeepalive = 25
-
-[Peer]
-PublicKey = ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ=
-AllowedIPs = 10.254.254.1/32, fdee:1337:c000:d00d::1/128
-Endpoint = 172.16.0.185:44044
-PersistentKeepalive = 25
-
-
-[TCPServerTunnel]
-ListenPort = 5000
-Target = service-one.servicenet:5000
-
-[TCPServerTunnel]
-ListenPort = 5001
-Target = service-two.servicenet:5001
-
-[TCPServerTunnel]
-ListenPort = 5080
-Target = service-three.servicenet:80
-
-[UDPProxyTunnel]
-BindAddress = 127.0.0.1:53
-Target = 1.1.1.1:53
-InactivityTimeout = 30 # If its set to 0, it will never timeout
-
-[Resolve]
-# Set DNS Resovle Strategy
-# `ipv4`: Prioritize A records.
-# `ipv6`: Prioritize AAAA records       .
-# `auto` (Default): If the WireGuard interface has IPv4 address only, it's equivalent to `ipv4`, otherwise it's equivalent to `ipv6`.
-ResolveStrategy = auto 
-```
-
-Wireproxy can also allow peers to connect to it:
-
-```ini
-[Interface]
-ListenPort = 5400
-...
-
-[Peer]
-PublicKey = YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY=
-AllowedIPs = 10.254.254.100/32
-# Note there is no Endpoint defined here.
-```
-
-# Health endpoint
-
-Wireproxy supports exposing a health endpoint for monitoring purposes.
-The argument `--info/-i` specifies an address and port (e.g. `localhost:9080`), which exposes a HTTP server that provides health status metric of the server.
-
-Currently two endpoints are implemented:
-
-`/metrics`: Exposes information of the wireguard daemon, this provides the same information you would get with `wg show`. [This](https://www.wireguard.com/xplatform/#example-dialog) shows an example of what the response would look like.
-
-`/readyz`: This responds with a json which shows the last time a pong is received from an IP specified with `CheckAlive`. When `CheckAlive` is set, a ping is sent out to addresses in `CheckAlive` per `CheckAliveInterval` seconds (defaults to 5) via wireguard. If a pong has not been received from one of the addresses within the last `CheckAliveInterval` seconds (+2 seconds for some leeway to account for latency), then it would respond with a 503, otherwise a 200.
-
-For example:
-
-```ini
-[Interface]
-PrivateKey = censored
-Address = 10.2.0.2/32
-DNS = 10.2.0.1
-CheckAlive = 1.1.1.1, 3.3.3.3
-CheckAliveInterval = 3
-
-[Peer]
-PublicKey = censored
-AllowedIPs = 0.0.0.0/0
-Endpoint = 149.34.244.174:51820
-
-[Socks5]
-BindAddress = 127.0.0.1:25344
-```
-
-`/readyz` would respond with
-
-```text
-< HTTP/1.1 503 Service Unavailable
-< Date: Thu, 11 Apr 2024 00:54:59 GMT
-< Content-Length: 35
-< Content-Type: text/plain; charset=utf-8
-<
-{"1.1.1.1":1712796899,"3.3.3.3":0}
-```
-
-And for:
-
-```ini
-[Interface]
-PrivateKey = censored
-Address = 10.2.0.2/32
-DNS = 10.2.0.1
-CheckAlive = 1.1.1.1
-```
-
-`/readyz` would respond with
-
-```text
-< HTTP/1.1 200 OK
-< Date: Thu, 11 Apr 2024 00:56:21 GMT
-< Content-Length: 23
-< Content-Type: text/plain; charset=utf-8
-<
-{"1.1.1.1":1712796979}
-```
-
-If nothing is set for `CheckAlive`, an empty JSON object with 200 will be the response.
-
-The peer which the ICMP ping packet is routed to depends on the `AllowedIPs` set for each peers.
+- **UDP path is untouched.** With `Stealth` omitted or false, wireproxy
+  behaves exactly like upstream and uses UDP.
+- One TLS connection is maintained per wireguard-go bind; if it breaks,
+  the bind reconnects automatically and starts a fresh WireGuard handshake.
+  Existing proxied TCP connections through the tunnel will reset across a
+  reconnect.
+- `BatchSize()` is 1 and framing state is per-connection, so a new TLS
+  connection resets the TunSafe header state on both ends.
+- Certificate verification is intentionally disabled (`InsecureSkipVerify`)
+  because Proton's Stealth server does not present a verifiable certificate;
+  authentication comes from WireGuard's own Noise handshake inside TLS.
+- The SNI only mimics an HTTPS hostname; the TLS ClientHello is Go's
+  standard `crypto/tls` one, not a browser-fingerprint (uTLS) hello. It
+  worked from the tested network; if a middlebox starts fingerprinting the
+  ClientHello, the next step would be to swap `crypto/tls` for
+  `refraction-networking/utls` in `stealth_bind.go`.
+- The default MTU stays `1420` (upstream default) and worked in testing,
+  even though TLS + TCP overhead is larger than plain UDP.
+- `StealthSNI` is shared by all peers; with multiple peers each uses the
+  single bind endpoint, which is not a supported upstream scenario here.
