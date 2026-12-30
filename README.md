@@ -6,7 +6,7 @@ VPN-style WireGuard-over-TLS ("Stealth") transport, for use on networks where
 **UDP is blocked**.
 
 Upstream wireproxy only supports WireGuard over UDP. Proton's WireGuard
-endpoint (for example `134.82.75.136:51820` in a Proton VPN config) listens on
+endpoint (for example `xxx.xxx.xxx.xxx:xxxx` in a Proton VPN config) listens on
 UDP, so the handshake times out when UDP is blocked. The same server is
 reachable on **TCP 443** and speaks Proton's "Stealth" transport: WireGuard
 packets carried inside TLS using TunSafe-style framing. The patch below teaches
